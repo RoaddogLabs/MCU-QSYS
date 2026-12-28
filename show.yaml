@@ -1,0 +1,28 @@
+show: example
+core: 192.168.1.100
+#heartbeat_ctl: Bridge_Heartbeat
+surface: 
+    type: mcu;
+    portIn: "SSL V-MIDI Port 1 Source"
+    portOut: "SSL V-MIDI Port 1 Destination"
+    slots: 8
+touch: { ignore_feedback_ms: 200 }
+
+#banks:
+#  state_ctl: Surface_Bank
+strips:
+  - { fader: Ch01_Fader, mute: Ch01_Mute, solo: Ch01_Solo, label: "LeadVox" }
+  - { fader: Ch02_Fader, mute: Ch02_Mute, solo: Ch02_Solo, label: "BV 1" }
+  - { fader: Ch03_Fader, mute: Ch03_Mute, solo: Ch03_Solo, label: "BV 2" }
+  - { fader: Ch04_Fader, mute: Ch04_Mute, solo: Ch04_Solo, label: "BV 3" }
+  - { fader: Ch05_Fader, mute: Ch05_Mute, solo: Ch05_Solo, label: "BV 4" }
+  - { fader: Ch06_Fader, mute: Ch06_Mute, solo: Ch06_Solo, label: "BV 5" }
+  - { fader: Ch07_Fader, mute: Ch07_Mute, solo: Ch07_Solo, label: "BV 6" }
+  - { fader: Ch08_Fader, mute: Ch08_Mute, solo: Ch08_Solo, label: "BV 7" }
+  
+  
+#buttons:
+#  - { note: 94, action: bank_up }    # check your surface's note numbers
+#  - { note: 95, action: bank_down }
+
+
