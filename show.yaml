@@ -1,28 +1,34 @@
 show: example
 core: 192.168.1.100
 #heartbeat_ctl: Bridge_Heartbeat
-surface: 
-    type: mcu;
+
+touch: { ignore_feedback_ms: 200 }
+
+surfaces:
+  - name: layer1
     portIn: "SSL V-MIDI Port 1 Source"
     portOut: "SSL V-MIDI Port 1 Destination"
     slots: 8
-touch: { ignore_feedback_ms: 200 }
+    strips:
+      - { fader: Ch01_Fader, mute: Ch01_Mute, solo: Ch01_Solo, label: "LeadVox" }
+      - { fader: Ch02_Fader, mute: Ch02_Mute, solo: Ch02_Solo, label: "BV 1" }
+      - { fader: Ch03_Fader, mute: Ch03_Mute, solo: Ch03_Solo, label: "BV 2" }
+      - { fader: Ch04_Fader, mute: Ch04_Mute, solo: Ch04_Solo, label: "BV 3" }
+      - { fader: Ch05_Fader, mute: Ch05_Mute, solo: Ch05_Solo, label: "BV 4" }
+      - { fader: Ch06_Fader, mute: Ch06_Mute, solo: Ch06_Solo, label: "BV 5" }
+      - { fader: Ch07_Fader, mute: Ch07_Mute, solo: Ch07_Solo, label: "Dante 1" }
+      - { fader: Ch08_Fader, mute: Ch08_Mute, solo: Ch08_Solo, label: "Dante 2" }
 
-#banks:
-#  state_ctl: Surface_Bank
-strips:
-  - { fader: Ch01_Fader, mute: Ch01_Mute, solo: Ch01_Solo, label: "LeadVox" }
-  - { fader: Ch02_Fader, mute: Ch02_Mute, solo: Ch02_Solo, label: "BV 1" }
-  - { fader: Ch03_Fader, mute: Ch03_Mute, solo: Ch03_Solo, label: "BV 2" }
-  - { fader: Ch04_Fader, mute: Ch04_Mute, solo: Ch04_Solo, label: "BV 3" }
-  - { fader: Ch05_Fader, mute: Ch05_Mute, solo: Ch05_Solo, label: "BV 4" }
-  - { fader: Ch06_Fader, mute: Ch06_Mute, solo: Ch06_Solo, label: "BV 5" }
-  - { fader: Ch07_Fader, mute: Ch07_Mute, solo: Ch07_Solo, label: "BV 6" }
-  - { fader: Ch08_Fader, mute: Ch08_Mute, solo: Ch08_Solo, label: "BV 7" }
-  
-  
-#buttons:
-#  - { note: 94, action: bank_up }    # check your surface's note numbers
-#  - { note: 95, action: bank_down }
-
-
+  - name: layer2
+    portIn: "SSL V-MIDI Port 5 Source"
+    portOut: "SSL V-MIDI Port 5 Destination"
+    slots: 8
+    strips:
+      - { fader: Ch09_Fader, mute: Ch09_Mute, solo: Ch09_Solo, label: "Dante 1" }
+      - { fader: Ch10_Fader, mute: Ch10_Mute, solo: Ch10_Solo, label: "Dante 2" }
+      - { fader: Ch11_Fader, mute: Ch11_Mute, solo: Ch11_Solo, label: "Dante 3" }
+      - { fader: Ch12_Fader, mute: Ch12_Mute, solo: Ch12_Solo, label: "Dante 4" }
+      - { fader: Ch13_Fader, mute: Ch13_Mute, solo: Ch13_Solo, label: "Dante 5" }
+      - { fader: Ch14_Fader, mute: Ch14_Mute, solo: Ch14_Solo, label: "Dante 6" }
+      - { fader: Ch15_Fader, mute: Ch15_Mute, solo: Ch15_Solo, label: "Dante 7" }
+      - { fader: Ch16_Fader, mute: Ch16_Mute, solo: Ch16_Solo, label: "Dante 8" }

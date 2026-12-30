@@ -3,164 +3,58 @@ import fs from 'node:fs';
 import yaml from 'js-yaml';
 import { QRC } from './qrc.js';
 import { MCU } from './mcu.js';
-
+import { createSurface } from './surface.js';
 
 const show = yaml.load(fs.readFileSync(process.argv[2], 'utf8'));
-const SLOTS = show.surface.slots ?? 8;
-const strips = show.strips;
-const bankCtl = show.banks?.state_ctl;
-const holdMs = show.touch?.ignore_feedback_ms ?? 150;
 
-const qrc = new QRC({ host: show.core, user: show.user, pass: show.pass });
-const mcu = new MCU(show.surface);
+// New format: a `surfaces:` list, one entry per SSL layer.
+// Old format (single `surface:` plus `strips:`) still works as one surface.
+const defs = show.surfaces ?? [{ name: 'layer1', ...show.surface, strips: show.strips, buttons: show.buttons }];
+const holdMs = show.touch?.ignore_feedback_ms ?? 200;
 
-let bank = 0;
-const touched = new Set();       // slots currently touched
-const settleUntil = new Map();   // slot -> time before which Q-SYS echoes are ignored
-const releaseTimers = new Map();   // slot -> pending release timer
-const baseline = new Map();      // slot -> first position reported after touch-down
-const moved = new Set();         // slots where the fader has travelled since touch-down
-const lastSent = new Map();      // control name -> last value we wrote (echo suppression)
-const cache = new Map();         // control name -> last known {Position, Value, String}
+const qrc = new QRC({ host: show.cores ?? show.core, user: show.user, pass: show.pass });
 
-const stripAt = (slot) => strips[bank * SLOTS + slot];
-const slotOf = (ctlName, key) => {
-  for (let s = 0; s < SLOTS; s++) if (stripAt(s)?.[key] === ctlName) return s;
-  return -1;
-};
-
-
-
-function drawSlot(slot) {
-  const st = stripAt(slot);
-  if (!st) { mcu.setFader(slot, 0); mcu.setScribble(slot, ''); return; }
-  if (!touched.has(slot)) mcu.setFader(slot, cache.get(st.fader)?.Position ?? 0);
-  mcu.setLED('mute', slot, !!cache.get(st.mute)?.Value);
-  mcu.setLED('solo', slot, !!cache.get(st.solo)?.Value);
-  mcu.setScribble(slot, cache.get(st.label_ctl)?.String ?? st.label ?? '');
-}
-
-function drawLabels() {
-  for (let s = 0; s < SLOTS; s++) {
-    const st = stripAt(s);
-    mcu.setScribble(s, st ? (cache.get(st.label_ctl)?.String ?? st.label ?? '') : '');
+const surfaces = [];
+for (const d of defs) {
+  if (!d.port && !(d.portIn && d.portOut)) {
+    console.error(`surface ${d.name}: no portIn/portOut in show.yaml, skipping it`);
+    continue;
+  }
+  try {
+    const mcu = new MCU({ port: d.port, portIn: d.portIn, portOut: d.portOut });
+    surfaces.push(createSurface({
+      name: d.name, mcu, qrc, strips: d.strips ?? [], slots: d.slots ?? 8, holdMs, buttons: d.buttons ?? [],
+    }));
+    console.log(`surface ${d.name}: opened ${d.portIn ?? d.port}`);
+  } catch (e) {
+    // one missing layer (e.g. not assigned in 360) must not take down the others
+    console.error(`surface ${d.name}: cannot open MIDI ports (${e.message}), skipping it`);
   }
 }
+if (!surfaces.length) { console.error('No surfaces could be opened.'); process.exit(1); }
 
-function drawAll() {
-  for (let s = 0; s < SLOTS; s++) drawSlot(s);
-}
+qrc.on('change', (_group, c) => surfaces.forEach((s) => s.onChange(c)));
 
-let lastActivity = 0;
-mcu.on('activity', () => {
-  const now = Date.now();
-  const wasIdle = now - lastActivity > 10000;
-  lastActivity = now;
-  if (wasIdle) { mcu.query(); setTimeout(() => { drawLabels(); drawAll(); }, 150); }
-});
-
-async function rebuildGroups() {
-  const all = strips.flatMap((s) => [s.fader, s.mute, s.solo, s.label_ctl].filter(Boolean));
-  await qrc.group('main', [...all, bankCtl].filter(Boolean), show.poll ?? 0.05);
-  // meters: visible strips only, faster poll
-  const vis = [...Array(SLOTS).keys()].map(stripAt).filter(Boolean).map((s) => s.meter).filter(Boolean);
-  await qrc.group('meters', vis, 0.05);
-}
-
-// ---- Q-SYS -> surface ----
-qrc.on('change', (group, c) => {
-  if (group === 'meters') {
-    const s = slotOf(c.Name, 'meter');
-    if (s >= 0) mcu.setMeter(s, c.Position ?? 0);
-    return;
-  }
-  const fs = slotOf(c.Name, 'fader');
-  if (!(fs >= 0 && touched.has(fs))) cache.set(c.Name, c);
-  if (c.Name === bankCtl) {
-    bank = Math.max(0, Math.round(c.Value));
-    for (let s = 0; s < SLOTS; s++) drawSlot(s);
-    rebuildGroups();
-    return;
-  }
-  let s;
-  if ((s = slotOf(c.Name, 'fader')) >= 0) {
-    if (touched.has(s) || Date.now() < (settleUntil.get(s) ?? 0) || lastSent.get(c.Name) === c.Position) return;
-    mcu.setFader(s, c.Position);
-  } else if ((s = slotOf(c.Name, 'mute')) >= 0) mcu.setLED('mute', s, !!c.Value);
-  else if ((s = slotOf(c.Name, 'solo')) >= 0) mcu.setLED('solo', s, !!c.Value);
-  else if ((s = slotOf(c.Name, 'label_ctl')) >= 0) mcu.setScribble(s, c.String);
-});
-
-// ---- surface -> Q-SYS ----
-mcu.on('touch', (slot, down) => {
-  clearTimeout(releaseTimers.get(slot));       // a bounce cancels the pending release
-  if (down) {
-    touched.add(slot); baseline.delete(slot); moved.delete(slot);
-  } else {
-    // tell the surface immediately where the fader physically is, so it doesn't drive back to the old host value
-    const st0 = stripAt(slot);
-    const p0 = st0 && lastSent.get(st0.fader);
-    if (p0 != null) mcu.setFader(slot, p0);
-
-    releaseTimers.set(slot, setTimeout(() => {
-      touched.delete(slot);
-      const st = stripAt(slot);
-      const pos = st && (lastSent.get(st.fader) ?? cache.get(st.fader)?.Position);
-      if (pos != null) {
-        mcu.setFader(slot, pos);
-        settleUntil.set(slot, Date.now() + 300);
-      }
-
-    }, holdMs));
-  }
-});
-
-mcu.on('fader', (slot, pos) => {
-  const st = stripAt(slot);
-  if (!st || !touched.has(slot)) return;
-  if (!baseline.has(slot)) { baseline.set(slot, pos); return; }   // touch-down report, not a move
-  if (!moved.has(slot)) {
-    if (Math.abs(pos - baseline.get(slot)) < 0.004) return;
-    moved.add(slot);
-  }
-  lastSent.set(st.fader, pos);
-  cache.set(st.fader, { ...cache.get(st.fader), Position: pos });  // so release never snaps to a stale value
-  qrc.setPosition(st.fader, pos).catch(console.error);
-});
-
-mcu.on('button', (kind, slot) => {
-  const st = stripAt(slot);
-  const name = st?.[kind];
-  if (!name) return;
-  qrc.setValue(name, cache.get(name)?.Value ? 0 : 1).catch(console.error);
-});
-
-mcu.on('key', (note) => {
-  const b = show.buttons?.find((x) => x.note === note);
-  if (b?.action === 'recall_snapshot') qrc.setValue(b.target, 1);
-  if (b?.action === 'press') qrc.setValue(b.target, 1).catch(console.error);
-  if (bankCtl && b?.action === 'bank_up') qrc.setValue(bankCtl, bank + 1);
-  if (bankCtl && b?.action === 'bank_down') qrc.setValue(bankCtl, Math.max(0, bank - 1));
-});
-
-// ---- lifecycle ----
-
+let firstReady = true;
 qrc.on('ready', async () => {
   console.log('QRC connected');
-    const names = [...new Set([bankCtl, ...strips.flatMap((s) =>
-      [s.fader, s.mute, s.solo, s.meter, s.label_ctl].filter(Boolean))].filter(Boolean))];
-    const res = await qrc.call('Control.Get', names);
-    for (const r of res) {
-      if (r.Error || r.Value === undefined) console.warn('MISSING control:', r.Name, r.Error ?? '');
+  try {
+    if (firstReady) {
+      firstReady = false;
+      const names = [...new Set(surfaces.flatMap((s) => s.controls()))];
+      // check one at a time: one bad name rejects a combined Control.Get
+      const missing = [];
+      for (const n of names) {
+        try { await qrc.call('Control.Get', [n]); } catch { missing.push(n); }
+      }
+      if (missing.length) console.warn('MISSING controls (not in design):', missing.join(', '));
+      await qrc.group('main', names, show.poll ?? 0.05);   // qrc.js replays this itself on reconnect
     }
-  await rebuildGroups(); // initial poll delivers a full state dump, which redraws the surface
-  drawLabels();
-  mcu.query();
-  for (const ms of [300, 1000, 2500]) setTimeout(drawAll, ms);
+    surfaces.forEach((s) => s.redraw());
+  } catch (e) { console.error('startup failed:', e.message); }
 });
 
 qrc.on('disconnected', () => console.log('QRC lost, retrying'));
-
 qrc.on('error', console.error);
 
 // heartbeat so the design can alarm if the bridge goes quiet
