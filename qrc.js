@@ -1,61 +1,93 @@
-// Minimal Q-SYS QRC client: JSON-RPC 2.0 over TCP 1710, null-terminated messages.
+// Q-SYS QRC client: JSON-RPC 2.0 over TCP 1710, null-terminated messages.
+// Takes one Core or a list (a redundant pair). Only a Core reporting State "Active" is used;
+// if it drops or stops being Active, the client rotates to the next one and replays its change groups.
 import net from 'node:net';
 import { EventEmitter } from 'node:events';
 
 const ts = () => new Date().toISOString().slice(11, 23);
 
 export class QRC extends EventEmitter {
-  constructor({ host, port = 1710, user, pass }) {
+  constructor({ host, port = 1710, user, pass, connectTimeoutMs = 3000, retryMs = 1500 }) {
     super();
-    Object.assign(this, { host, port, user, pass });
+    Object.assign(this, { port, user, pass, connectTimeoutMs, retryMs });
+    this.hosts = [].concat(host);
+    this.hostIdx = 0;
     this.nextId = 1;
     this.pending = new Map();
-    this.groups = new Map(); // id -> {names, rate}, replayed on reconnect
+    this.groups = new Map();   // id -> {names, rate}, replayed on every (re)connect
+    this.ready = false;
+    this.activeHost = null;
   }
 
   connect() {
+    const host = this.hosts[this.hostIdx];
+    const sock = net.connect({ host, port: this.port });
+    this.sock = sock;
     this.buf = '';
-    this.sock = net.connect(this.port, this.host);
-    this.sock.setEncoding('utf8');
+    this.ready = false;
+    sock.setEncoding('utf8');
+    sock.setTimeout(this.connectTimeoutMs);   // covers an unreachable host and a stalled handshake
 
-    this.sock.on('connect', async () => {
-      try {
-        if (this.user) await this.call('Logon', { User: this.user, Password: this.pass });
-        for (const [id, g] of this.groups) await this._startGroup(id, g);
-        // Core drops idle sockets, so keep it alive
-        this.keepAlive = setInterval(() => this._send({ jsonrpc: '2.0', method: 'NoOp', params: {} }), 20000);
-        this.emit('ready');
-      } catch (e) { this.emit('error', e); }
+    sock.on('timeout', () => {
+      if (!this.ready) { console.warn(`${host}: no response in ${this.connectTimeoutMs} ms, trying next Core`); sock.destroy(); }
     });
 
-    this.sock.on('data', (chunk) => {
+    sock.on('connect', async () => {
+      try {
+        if (this.user) await this.call('Logon', { User: this.user, Password: this.pass });
+        // A standby or idle Core accepts connections but is not running the design
+        const st = await this.call('StatusGet', 0).catch(() => null);
+        if (st?.State && st.State !== 'Active') {
+          console.warn(`${host} reports ${st.State}, trying next Core`);
+          return sock.destroy();
+        }
+        if (sock !== this.sock) return;
+        sock.setTimeout(0);
+        this.ready = true;
+        this.activeHost = host;
+        for (const [id, g] of this.groups) await this._startGroup(id, g);
+        this.keepAlive = setInterval(() => this._send({ jsonrpc: '2.0', method: 'NoOp', params: {} }), 20000);
+        this.emit('ready', host);
+      } catch (e) {
+        if (e.message !== 'connection closed') console.error(`${host}:`, e.message);
+        sock.destroy();
+      }
+    });
+
+    sock.on('data', (chunk) => {
       this.buf += chunk;
       let i;
       while ((i = this.buf.indexOf('\0')) >= 0) {
         const raw = this.buf.slice(0, i);
         this.buf = this.buf.slice(i + 1);
-        if (raw.trim()) this._handle(JSON.parse(raw));
+        if (!raw.trim()) continue;
+        try { this._handle(JSON.parse(raw)); } catch (e) { console.error('bad QRC message:', e.message); }
       }
     });
 
-    const retry = () => {
+    sock.on('error', (e) => console.error(`QRC socket error (${host}):`, e.code || e.message));
+
+    sock.on('close', () => {
+      if (sock !== this.sock) return;
       clearInterval(this.keepAlive);
-      this.emit('disconnected');
-      setTimeout(() => this.connect(), 2000);
-    };
-    //this.sock.on('error', () => {});
-    this.sock.on('error', (e) => console.error('QRC socket error:', e.code || e.message));
-    this.sock.on('close', retry);
+      for (const p of this.pending.values()) p.reject(new Error('connection closed'));
+      this.pending.clear();
+      const wasReady = this.ready;
+      this.ready = false;
+      if (wasReady) this.emit('disconnected');
+      // with a pair, always try the other Core next; it only gets used if it reports Active
+      if (this.hosts.length > 1) this.hostIdx = (this.hostIdx + 1) % this.hosts.length;
+      setTimeout(() => this.connect(), wasReady ? 500 : this.retryMs);
+    });
   }
 
-  //_send(obj) { this.sock?.writable && this.sock.write(JSON.stringify(obj) + '\0'); }
-  
-	_send(obj) {
+  _send(obj) {
     if (process.env.DEBUG) console.log(ts(), '>>', JSON.stringify(obj));
     this.sock?.writable && this.sock.write(JSON.stringify(obj) + '\0');
   }
 
   call(method, params) {
+    if (!this.sock?.writable) return Promise.reject(new Error('not connected'));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -64,10 +96,18 @@ export class QRC extends EventEmitter {
   }
 
   _handle(msg) {
-  
-  const emptyPoll = msg.method === 'ChangeGroup.Poll' && !msg.params?.Changes?.length;
+    const emptyPoll = msg.method === 'ChangeGroup.Poll' && !msg.params?.Changes?.length;
     if (process.env.DEBUG && !emptyPoll) console.log(ts(), '<<', JSON.stringify(msg));
-    // AutoPoll results arrive as ChangeGroup.Poll messages (verify shape on your firmware)
+
+    if (msg.method === 'EngineStatus') {
+      // the connected Core stopped being Active (failover happened): move to the other one
+      if (this.ready && msg.params?.State && msg.params.State !== 'Active') {
+        console.warn(`${this.activeHost} is now ${msg.params.State}, switching Core`);
+        this.sock.destroy();
+      }
+      return;
+    }
+
     const poll = msg.method === 'ChangeGroup.Poll' ? msg.params : msg.result?.Changes ? msg.result : null;
     if (poll) {
       for (const c of poll.Changes) this.emit('change', poll.Id, c);
@@ -83,22 +123,23 @@ export class QRC extends EventEmitter {
   async group(id, names, rate) {
     const g = { names, rate };
     this.groups.set(id, g);
-    if (this.sock?.writable) await this._startGroup(id, g);
+    if (this.ready) await this._startGroup(id, g);
   }
 
   async _startGroup(id, { names, rate }) {
-    //await this.call('ChangeGroup.Clear', { Id: id });
-    // Clear fails if the group doesn't exist yet (first run), which is fine
-   try { await this.call('ChangeGroup.Clear', { Id: id }); } catch {}
-   if (!names.length) return;
-   await this.call('ChangeGroup.AddControl', { Id: id, Controls: names });
-     await this.call('ChangeGroup.AutoPoll', { Id: id, Rate: rate });
-    //if (names.length) await this.call('ChangeGroup.AddControl', { Id: id, Controls: names });
-    //await this.call('ChangeGroup.AutoPoll', { Id: id, Rate: rate });
+    // Clear fails if the group doesn't exist yet, which is normal on a fresh Core
+    try { await this.call('ChangeGroup.Clear', { Id: id }); } catch {}
+    if (!names.length) return;
+    const r = await this.call('ChangeGroup.AddControl', { Id: id, Controls: names });
+    if (r?.UnknownControls?.length) console.warn(`[${id}] unknown controls:`, r.UnknownControls.join(', '));
+    await this.call('ChangeGroup.AutoPoll', { Id: id, Rate: rate });
   }
 
-  // VERIFY FIRST: Position on Control.Set. If your firmware only accepts Value,
-  // convert position -> dB with the strip's fader_scale (or use Component.Set).
-  setPosition(name, position) { return this.call('Control.Set', { Name: name, Position: position }); }
-  setValue(name, value) { return this.call('Control.Set', { Name: name, Value: value }); }
+  // While no Core is connected these are dropped quietly, so a surface being moved doesn't flood the log
+  setPosition(name, position) {
+    return this.ready ? this.call('Control.Set', { Name: name, Position: position }) : Promise.resolve(null);
+  }
+  setValue(name, value) {
+    return this.ready ? this.call('Control.Set', { Name: name, Value: value }) : Promise.resolve(null);
+  }
 }

@@ -1,5 +1,5 @@
 show: example
-core: 192.168.1.100
+cores: [192.168.1.100, 192.168.1.101]   # primary, backup 
 #heartbeat_ctl: Bridge_Heartbeat
 
 touch: { ignore_feedback_ms: 200 }
